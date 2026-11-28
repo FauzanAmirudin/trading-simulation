@@ -253,8 +253,8 @@ export async function generateOrderBookWorkbook(options: OrderBookExportOptions 
     const sheet2 = workbook.addWorksheet("Log Order Masuk");
 
     const headerRow2 = sheet2.addRow([
-      'No', 'Waktu Masuk', 'Periode', 'Sesi', 'Ronde', 'Nama Responden', 'Saham', 'Tipe Order', 
-      'Harga (Bid/Ask)', 'Jumlah Lot (Awal)', 'Status Order'
+      'No', 'Waktu Masuk', 'Periode', 'Sesi', 'Ronde', 'Nama Responden', 'Saham', 'Tipe Order',
+      'Harga (Bid/Ask)', 'Jumlah (Lot)', 'Status Order'
     ]);
 
     headerRow2.eachCell((cell) => {
@@ -270,17 +270,20 @@ export async function generateOrderBookWorkbook(options: OrderBookExportOptions 
         cell.border = borderStyle; cell.alignment = { horizontal: 'center', vertical: 'middle' };
       });
     } else {
-      filteredOrders.forEach((o, idx) => {
+      let rowNum = 1;
+      const appendOrderRow = (
+        o: (typeof filteredOrders)[0],
+        lots: number,
+        statusOrder: "COMPLETED" | "CANCELLED" | "OPEN"
+      ) => {
         const round = roundMap[o.roundId];
         const userName = userMap[o.userId] || (o.userId ? `User #${o.userId}` : "Sistem/Unknown");
         const timeStr = formatWibDateTime(o.createdAt);
         const harga = Number(o.harga || 0);
-        const originalLots = Number(o.jumlah || 0) + (orderMatchedLots[o.id] || 0);
         const tipeOrder = (o.tipe || "BID").toUpperCase();
-        const statusOrder = (o.status || "OPEN").toUpperCase();
 
         const row = sheet2.addRow([
-          idx + 1,
+          rowNum++,
           timeStr,
           `Periode ${round?.period || "-"}`,
           `Sesi ${round?.sessionGroup || "-"}`,
@@ -289,20 +292,60 @@ export async function generateOrderBookWorkbook(options: OrderBookExportOptions 
           o.stockCode || "-",
           tipeOrder,
           harga,
-          originalLots,
+          lots,
           statusOrder
         ]);
 
         row.eachCell((cell, colNumber) => {
-          cell.border = borderStyle; cell.alignment = { vertical: 'middle' };
+          cell.border = borderStyle;
+          cell.alignment = { vertical: 'middle' };
+          if (colNumber === 1) {
+            cell.alignment = { horizontal: 'center', vertical: 'middle' };
+          }
           if (colNumber === 8) {
             cell.font = { bold: true, color: { argb: tipeOrder === "BID" ? 'FF00B050' : 'FFFF0000' } };
             cell.alignment = { horizontal: 'center', vertical: 'middle' };
           }
-          if (colNumber === 9) { cell.numFmt = 'Rp #,##0.00'; }
-          if (colNumber === 10) { cell.numFmt = '#,##0'; cell.alignment = { horizontal: 'center', vertical: 'middle' }; }
+          if (colNumber === 9) {
+            cell.numFmt = 'Rp #,##0.00';
+          }
+          if (colNumber === 10) {
+            cell.numFmt = '#,##0';
+            cell.alignment = { horizontal: 'center', vertical: 'middle' };
+          }
+          if (colNumber === 11) {
+            cell.alignment = { horizontal: 'center', vertical: 'middle' };
+            cell.font = {
+              bold: true,
+              color: {
+                argb:
+                  statusOrder === "COMPLETED"
+                    ? "FF047857"
+                    : statusOrder === "CANCELLED"
+                    ? "FF6B7280"
+                    : "FFD97706",
+              },
+            };
+          }
         });
-      });
+      };
+
+      for (const o of filteredOrders) {
+        const matchedLots = orderMatchedLots[o.id] || 0;
+        const remainingLots = Math.max(0, Number(o.jumlah || 0));
+        const rawStatus = (o.status || "open").toLowerCase();
+        const unmatchedStatus: "CANCELLED" | "OPEN" = rawStatus === "open" ? "OPEN" : "CANCELLED";
+
+        if (matchedLots > 0) {
+          // Model A: catat khusus jumlah lot yang benar-benar match sebagai COMPLETED
+          appendOrderRow(o, matchedLots, "COMPLETED");
+        }
+
+        if (remainingLots > 0 || matchedLots === 0) {
+          // Model A: catat khusus lot sisa/gagal yang tidak match sebagai CANCELLED (atau OPEN bila masih berjalan)
+          appendOrderRow(o, remainingLots, unmatchedStatus);
+        }
+      }
     }
 
     sheet2.columns = [
