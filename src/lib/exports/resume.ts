@@ -487,7 +487,7 @@ export async function generateResumeWorkbook(options: ResumeExportOptions = {}):
 
       // --- SECTION 1: PREDIKSI & ORDER TRANSAKSI RESPONDEN ---
       const predHeaderRow = sheet.addRow([
-        'Waktu Input', 'Periode', 'Sesi', 'Ronde', 'Kode Saham', 'Pilihan Transaksi', 'Jumlah (Lot)', 'Harga Tebak / Order', 'Harga Open', 'Harga Tutup Pasar', 'Selisih', 'Akurasi', 'Rata-rata Akurasi Ronde'
+        'Waktu Input', 'Periode', 'Sesi', 'Ronde', 'Kode Saham', 'Pilihan Transaksi', 'Jumlah (Lot)', 'Harga Tebak / Order', 'Harga Open', 'Harga Pasar', 'Selisih', 'Akurasi', 'Rata-rata Akurasi Ronde'
       ]);
       
       predHeaderRow.eachCell((cell) => {
@@ -832,7 +832,7 @@ export async function generateResumeWorkbook(options: ResumeExportOptions = {}):
         { width: 14 }, // 7. Jumlah (Lot) / Harga
         { width: 22 }, // 8. Harga Tebak / Order / Jumlah Lot TX
         { width: 22 }, // 9. Harga Acuan / Buka / Total Value TX
-        { width: 22 }, // 10. Harga Tutup Pasar / Intervensi
+        { width: 20 }, // 10. Harga Pasar / Intervensi
         { width: 24 }, // 11. Selisih / Lawan Transaksi
         { width: 16 }, // 12. Akurasi
         { width: 26 }, // 13. Rata-rata Akurasi Ronde
