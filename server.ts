@@ -18,6 +18,7 @@ import { isValidTickSize, getTickSize, getAutoRejectionLimits } from "./src/lib/
 import { createFullBackup } from "./src/lib/backup-service";
 import type { BackupResult } from "./src/lib/backup-service";
 import { ensureStocksSchemaAndSync } from "./src/db/stocks-data";
+import { upsertExperimentalConfig } from "./src/lib/evaluation-guard";
 
 // ============================================================
 // SERVER SETUP
@@ -86,6 +87,77 @@ let interventionCache: Record<string, { title: string; content: string }> = {};
 export type PeriodStateType = "idle" | "running" | "paused" | "completed";
 let periodStates: Record<number, PeriodStateType> = { 0: "idle", 1: "idle", 2: "idle", 3: "idle" };
 let completedSessions: Record<number, number[]> = { 0: [], 1: [], 2: [], 3: [] };
+let evaluationUnlocked = false;
+let evaluationCycleStartedAt: string | null = null;
+let currentCycleParticipantIds = new Set<number>();
+
+async function setEvaluationUnlocked(unlocked: boolean, unlockedAtIso?: string) {
+  try {
+    evaluationUnlocked = unlocked;
+    await upsertExperimentalConfig(
+      "evaluation_unlocked",
+      "Status Pembukaan Kuesioner Evaluasi",
+      unlocked ? "true" : "false"
+    );
+    await upsertExperimentalConfig(
+      "evaluation_unlocked_at",
+      "Waktu Pembukaan Kuesioner Evaluasi",
+      unlocked ? (unlockedAtIso || new Date().toISOString()) : ""
+    );
+    if (!unlocked && io) {
+      io.emit("evaluation-locked", { unlocked: false });
+    }
+  } catch (err) {
+    console.error("[Scheduler] Error setting evaluation_unlocked:", err);
+  }
+}
+
+function recordCycleParticipant(userId: number) {
+  if (activePeriod !== null && activePeriod >= 1 && typeof userId === "number" && !isNaN(userId)) {
+    currentCycleParticipantIds.add(userId);
+  }
+}
+
+async function captureConnectedCycleParticipants() {
+  if (!io || activePeriod === null || activePeriod < 1) return;
+  try {
+    const sockets = await io.fetchSockets();
+    for (const s of sockets) {
+      if (s.data?.userRole === "responden" && typeof s.data?.userId === "number") {
+        currentCycleParticipantIds.add(s.data.userId);
+      }
+    }
+  } catch (err) {
+    console.error("[Scheduler] Error capturing connected participants:", err);
+  }
+}
+
+async function flushCycleParticipantsToDb() {
+  try {
+    await upsertExperimentalConfig(
+      "evaluation_eligible_user_ids",
+      "Daftar ID Responden Partisipan Siklus Trading",
+      JSON.stringify(Array.from(currentCycleParticipantIds))
+    );
+  } catch (err) {
+    console.error("[Scheduler] Error flushing cycle participants:", err);
+  }
+}
+
+async function resetCycleTracking(startIso: string | null) {
+  currentCycleParticipantIds = new Set<number>();
+  evaluationCycleStartedAt = startIso;
+  try {
+    await upsertExperimentalConfig(
+      "evaluation_cycle_started_at",
+      "Waktu Mulai Siklus Trading Saat Ini",
+      startIso || ""
+    );
+    await flushCycleParticipantsToDb();
+  } catch (err) {
+    console.error("[Scheduler] Error resetting cycle tracking:", err);
+  }
+}
 
 async function loadPeriodStates() {
   try {
@@ -106,6 +178,42 @@ async function loadPeriodStates() {
       } else {
         await db.insert(experimentalConfig).values({ key: compKey, title: `Completed Sessions Period ${i}`, content: "[]" });
         completedSessions[i] = [];
+      }
+    }
+
+    // Load evaluation lock state (defaults strictly to "false" unless explicitly unlocked)
+    const [evalUnlockRow] = await db
+      .select()
+      .from(experimentalConfig)
+      .where(eq(experimentalConfig.key, "evaluation_unlocked"))
+      .limit(1);
+    if (evalUnlockRow) {
+      evaluationUnlocked = evalUnlockRow.content === "true";
+    } else {
+      await upsertExperimentalConfig("evaluation_unlocked", "Status Pembukaan Kuesioner Evaluasi", "false");
+      evaluationUnlocked = false;
+    }
+
+    const [cycleStartRow] = await db
+      .select()
+      .from(experimentalConfig)
+      .where(eq(experimentalConfig.key, "evaluation_cycle_started_at"))
+      .limit(1);
+    evaluationCycleStartedAt = cycleStartRow?.content ? cycleStartRow.content : null;
+
+    const [eligibleRow] = await db
+      .select()
+      .from(experimentalConfig)
+      .where(eq(experimentalConfig.key, "evaluation_eligible_user_ids"))
+      .limit(1);
+    if (eligibleRow?.content) {
+      try {
+        const parsed = JSON.parse(eligibleRow.content);
+        if (Array.isArray(parsed)) {
+          currentCycleParticipantIds = new Set(parsed.filter((n): n is number => typeof n === "number"));
+        }
+      } catch {
+        currentCycleParticipantIds = new Set<number>();
       }
     }
   } catch (err) {
@@ -841,6 +949,11 @@ async function runRound(
   const roundLabel = `P${periodNumber}-S${session.sessionNumber}-R${roundIdx + 1}`;
   console.log(`[Scheduler] ${roundLabel}: ${orderedStocks.map(s => s.kodeSaham).join(", ")}`);
 
+  if (periodNumber >= 1) {
+    await captureConnectedCycleParticipants();
+    await flushCycleParticipantsToDb();
+  }
+
   io.emit("round-started", {
     roundNumber: roundIdx + 1,
     roundDbId: activeRoundDbId ?? undefined,
@@ -962,6 +1075,11 @@ async function runRound(
     openingPrices: activeOpeningPrices,
   });
 
+  if (periodNumber >= 1) {
+    await captureConnectedCycleParticipants();
+    await flushCycleParticipantsToDb();
+  }
+
   activeRoundDbId = null; activeStocks = []; activeOrderBooks = {}; currentIntervention = "NONE";
   console.log(`[Scheduler] ${roundLabel} DONE`);
 }
@@ -989,11 +1107,33 @@ async function startSingleSession(
     await resetAllBalancesAndPortfolios();
   }
 
+  // Pastikan evaluasi selalu TERKUNCI setiap kali sesi trading berjalan atau dimulai ulang
+  const isFreshCycleStart =
+    (periodNumber === 1 && sessionIdx === 0 && startFromRoundIdx === 0 && initialPhase === null) ||
+    (periodNumber >= 1 && evaluationUnlocked);
+
+  if (isFreshCycleStart) {
+    await resetCycleTracking(new Date().toISOString());
+  } else if (periodNumber >= 1 && !evaluationCycleStartedAt) {
+    evaluationCycleStartedAt = new Date().toISOString();
+    await upsertExperimentalConfig(
+      "evaluation_cycle_started_at",
+      "Waktu Mulai Siklus Trading Saat Ini",
+      evaluationCycleStartedAt
+    );
+  }
+  await setEvaluationUnlocked(false);
+
   const periodConfig = getPeriodConfig(periodNumber);
   activePeriod = periodNumber;
   activeSessionIdx = sessionIdx;
   periodAborted = false;
   currentPhase = initialPhase !== null ? initialPhase : "IDLE";
+
+  if (periodNumber >= 1) {
+    await captureConnectedCycleParticipants();
+    await flushCycleParticipantsToDb();
+  }
 
   try {
     console.log(`[Scheduler] ===== PERIOD ${periodNumber} SESSION ${sessionIdx} STARTED =====`);
@@ -1042,13 +1182,25 @@ async function startSingleSession(
 
     if (!wasAborted) {
       console.log(`[Scheduler] ===== PERIOD ${periodNumber} SESSION ${sessionIdx} COMPLETE =====`);
+      if (periodNumber >= 1) {
+        await captureConnectedCycleParticipants();
+        await flushCycleParticipantsToDb();
+      }
       await addCompletedSession(periodNumber, sessionIdx);
       await setPeriodState(periodNumber, "idle");
+
+      // Commit evaluation_unlocked BEFORE emitting any completion socket event to avoid race condition
+      let unlockedAt: string | undefined;
+      if (periodNumber === 3 && sessionIdx === 3) {
+        unlockedAt = new Date().toISOString();
+        await setEvaluationUnlocked(true, unlockedAt);
+        console.log(`[Scheduler] SIMULATION FULLY FINISHED! Evaluation unlocked at ${unlockedAt} — emitting simulation-finished...`);
+      }
+
       io.emit("session-completed", { periodNumber, sessionIdx });
       io.emit("period-ended", { periodNumber });
       if (periodNumber === 3 && sessionIdx === 3) {
-        console.log(`[Scheduler] SIMULATION FULLY FINISHED! Emitting simulation-finished...`);
-        io.emit("simulation-finished", { periodNumber: 3, sessionNumber: 4 });
+        io.emit("simulation-finished", { periodNumber: 3, sessionNumber: 4, unlockedAt });
       }
     } else {
       console.log(`[Scheduler] ===== PERIOD ${periodNumber} SESSION ${sessionIdx} ABORTED =====`);
@@ -1165,6 +1317,10 @@ app.prepare().then(async () => {
         socket.data.userId = user.id;
         socket.data.userRole = user.role;
         socket.join(`user:${user.id}`);
+        if (activePeriod !== null && activePeriod >= 1 && user.role === "responden") {
+          recordCycleParticipant(user.id);
+          await flushCycleParticipantsToDb();
+        }
         socket.emit("auth-success", { user: { id: user.id, nama: user.nama, role: user.role, saldo: Number(user.saldo) } });
         socket.emit("period-state-changed", periodStates);
         socket.emit("completed-sessions-changed", completedSessions);
@@ -1423,7 +1579,7 @@ app.prepare().then(async () => {
             AND users.role = 'responden'
         `);
 
-        // Reset state & completed sessions
+        // Reset state & completed sessions + lock evaluation BEFORE emitting force-questionnaire
         completedSessions = { 0: [], 1: [], 2: [], 3: [] };
         for (let i = 0; i <= 3; i++) {
           await db.update(experimentalConfig)
@@ -1431,6 +1587,8 @@ app.prepare().then(async () => {
             .where(eq(experimentalConfig.key, `period_${i}_completed_sessions`));
           await setPeriodState(i, "idle");
         }
+        await setEvaluationUnlocked(false);
+        await resetCycleTracking(null);
 
         // Notify respondents of balance & portfolio reset
         const allRespondents = await db.select().from(users).where(eq(users.role, "responden"));
@@ -1461,6 +1619,12 @@ app.prepare().then(async () => {
           if (pn === 0 && (completedSessions[1]?.length ?? 0) === 0) {
             await resetAllBalancesAndPortfolios();
           }
+          if (pn >= 1) {
+            await setEvaluationUnlocked(false);
+          }
+          if (pn === 1 && (completedSessions[2]?.length ?? 0) === 0 && (completedSessions[3]?.length ?? 0) === 0) {
+            await resetCycleTracking(null);
+          }
         } else {
           // Reset all periods & cancel all open orders
           completedSessions = { 0: [], 1: [], 2: [], 3: [] };
@@ -1472,6 +1636,8 @@ app.prepare().then(async () => {
           }
           await db.update(orderBook).set({ status: "cancelled" }).where(eq(orderBook.status, "open"));
           await db.update(rounds).set({ status: "aborted" }).where(inArray(rounds.status, ["pending", "active"]));
+          await setEvaluationUnlocked(false);
+          await resetCycleTracking(null);
         }
       } else {
         // Mode "state" (Level 1: State Only)
@@ -1482,6 +1648,8 @@ app.prepare().then(async () => {
             .where(eq(experimentalConfig.key, `period_${i}_completed_sessions`));
           await setPeriodState(i, "idle");
         }
+        await setEvaluationUnlocked(false);
+        await resetCycleTracking(null);
       }
 
       io.emit("completed-sessions-changed", completedSessions);
@@ -1519,6 +1687,12 @@ app.prepare().then(async () => {
 
       if (pn === 0 && (completedSessions[1]?.length ?? 0) === 0) {
         await resetAllBalancesAndPortfolios();
+      }
+      if (pn >= 1) {
+        await setEvaluationUnlocked(false);
+      }
+      if (pn === 1 && (completedSessions[2]?.length ?? 0) === 0 && (completedSessions[3]?.length ?? 0) === 0) {
+        await resetCycleTracking(null);
       }
 
       io.emit("completed-sessions-changed", completedSessions);
@@ -1662,6 +1836,7 @@ app.prepare().then(async () => {
         });
       }
 
+      recordCycleParticipant(userId);
       socket.emit("prediction-saved", { stockId, predictedPrice, count: activePredictions[stockId].length });
     });
 
@@ -1705,6 +1880,8 @@ app.prepare().then(async () => {
 
       const [user] = await db.select().from(users).where(eq(users.id, userId)).limit(1);
       if (!user) { socket.emit("order-error", { message: "User tidak ditemukan" }); return; }
+
+      recordCycleParticipant(userId);
 
       const totalCost = harga * jumlah * 100;
       const saldo = Number(user.saldo) || 0;

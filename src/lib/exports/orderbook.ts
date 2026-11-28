@@ -177,8 +177,9 @@ export async function generateOrderBookWorkbook(options: OrderBookExportOptions 
     const sheet = workbook.addWorksheet("Order Book & Spread");
 
     const headerRow = sheet.addRow([
-      'No', 'Waktu Transaksi', 'Periode', 'Sesi', 'Ronde', 'Saham', 'Sub-Sesi', 
-      'Bid Beli (Best Bid)', 'Bid Jual (Best Ask)', 'Harga Transaksi', 'Selisih (Spread)', 
+      'No', 'Waktu Transaksi', 'Periode', 'Sesi', 'Ronde', 'Saham', 'Sub-Sesi',
+      'Pembeli (Buyer)', 'Penjual (Seller)',
+      'Bid Beli (Best Bid)', 'Bid Jual (Best Ask)', 'Harga Transaksi', 'Selisih (Spread)',
       'Jumlah (Lot)', 'Total Nilai', 'Intervensi'
     ]);
 
@@ -189,8 +190,8 @@ export async function generateOrderBookWorkbook(options: OrderBookExportOptions 
 
     if (filteredTxs.length === 0) {
       const emptyRow = sheet.addRow([
-        '-', '-', '-', '-', '-', '-', 'Tidak ada transaksi lelang yang match pada sesi/ronde ini', 
-        '-', '-', '-', '-', '-', '-', '-'
+        '-', '-', '-', '-', '-', '-', 'Tidak ada transaksi lelang yang match pada sesi/ronde ini',
+        '-', '-', '-', '-', '-', '-', '-', '-', '-'
       ]);
       emptyRow.eachCell((cell) => {
         cell.border = borderStyle; cell.alignment = { horizontal: 'center', vertical: 'middle' };
@@ -199,6 +200,10 @@ export async function generateOrderBookWorkbook(options: OrderBookExportOptions 
       filteredTxs.forEach((tx, idx) => {
         const round = roundMap[tx.roundId];
         const timeStr = formatWibDateTime(tx.createdAt);
+        const buyerId = tx.orderBuyId ? orderUserMap[tx.orderBuyId] : undefined;
+        const sellerId = tx.orderSellId ? orderUserMap[tx.orderSellId] : undefined;
+        const buyerName = buyerId ? (userMap[buyerId] || `User #${buyerId}`) : "Sistem/Unknown";
+        const sellerName = sellerId ? (userMap[sellerId] || `User #${sellerId}`) : "Sistem/Unknown";
         const bidBeli = orderPriceMap[tx.orderBuyId] || Number(tx.harga);
         const bidJual = orderPriceMap[tx.orderSellId] || Number(tx.harga);
         const hargaTransaksi = Number(tx.harga);
@@ -212,6 +217,8 @@ export async function generateOrderBookWorkbook(options: OrderBookExportOptions 
           `Ronde ${round?.roundIndex !== undefined ? round.roundIndex + 1 : "-"}`,
           tx.stockCode,
           `Sub-Sesi ${tx.subSession}`,
+          buyerName,
+          sellerName,
           bidBeli,
           bidJual,
           hargaTransaksi,
@@ -223,15 +230,19 @@ export async function generateOrderBookWorkbook(options: OrderBookExportOptions 
 
         row.eachCell((cell, colNumber) => {
           cell.border = borderStyle; cell.alignment = { vertical: 'middle' };
-          if ([8, 9, 10, 11, 13].includes(colNumber)) { cell.numFmt = 'Rp #,##0.00'; }
-          if (colNumber === 12) { cell.numFmt = '#,##0'; cell.alignment = { horizontal: 'center', vertical: 'middle' }; }
+          if (colNumber === 8 || colNumber === 9) {
+            cell.alignment = { horizontal: 'center', vertical: 'middle' };
+          }
+          if ([10, 11, 12, 13, 15].includes(colNumber)) { cell.numFmt = 'Rp #,##0.00'; }
+          if (colNumber === 14) { cell.numFmt = '#,##0'; cell.alignment = { horizontal: 'center', vertical: 'middle' }; }
         });
       });
     }
 
     sheet.columns = [
       { width: 6 }, { width: 24 }, { width: 12 }, { width: 10 }, { width: 10 },
-      { width: 12 }, { width: 14 }, { width: 20 }, { width: 20 }, { width: 20 }, 
+      { width: 12 }, { width: 14 }, { width: 20 }, { width: 20 },
+      { width: 20 }, { width: 20 }, { width: 20 },
       { width: 18 }, { width: 14 }, { width: 24 }, { width: 18 }
     ];
     sheet.views = [{ state: 'frozen', ySplit: 1 }];

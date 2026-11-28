@@ -491,13 +491,37 @@ function TradingPageContent() {
       toast.warning("Sesi perdagangan telah dihentikan oleh admin.", { id: "trading-period-aborted" });
     };
     const onExperimentEnded = () => { toast.success("Eksperimen selesai! Terima kasih."); };
-    const onSimulationFinished = () => {
+    let isRedirectingEval = false;
+    const onSimulationFinished = async () => {
+      if (isRedirectingEval) return;
       const alreadyDone =
         typeof window !== "undefined" &&
         sessionStorage.getItem(`simulasi_eval_done_${user?.id}`) === "true";
       if (alreadyDone) return;
 
+      try {
+        const res = await fetch(`/api/evaluation/status?userId=${encodeURIComponent(user?.id || "")}&_t=${Date.now()}`, {
+          cache: "no-store",
+          headers: { Accept: "application/json" },
+        });
+        if (!res.ok) return;
+        const evalData = await res.json();
+        if (
+          !evalData?.success ||
+          !evalData.isInitialQuestionnaireCompleted ||
+          !evalData.isSimulationEnded ||
+          !evalData.canAccessEvaluation ||
+          evalData.isCompleted
+        ) {
+          return;
+        }
+      } catch {
+        return;
+      }
+
+      isRedirectingEval = true;
       toast.info("Seluruh sesi perdagangan telah selesai! Mengalihkan ke evaluasi akhir...", {
+        id: "eval-redirect-toast",
         duration: 4000,
       });
       setTimeout(() => {

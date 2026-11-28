@@ -36,6 +36,8 @@ export default function EvaluationPage() {
   const [isCompleted, setIsCompleted] = useState(false);
   const [completedAt, setCompletedAt] = useState<string | null>(null);
   const [isSimulationEnded, setIsSimulationEnded] = useState(false);
+  const [canAccessEvaluation, setCanAccessEvaluation] = useState(false);
+  const [lockReason, setLockReason] = useState<string | null>(null);
 
   // Map question ID (1..10) to selected Likert value (1..5)
   const [answers, setAnswers] = useState<Record<number, number>>({});
@@ -52,6 +54,8 @@ export default function EvaluationPage() {
       return;
     }
 
+    let isMounted = true;
+
     async function checkStatus() {
       try {
         const res = await fetch(`/api/evaluation/status?userId=${user?.id}&_t=${Date.now()}`, {
@@ -66,19 +70,34 @@ export default function EvaluationPage() {
         const isJson = res.headers.get("content-type")?.includes("application/json");
         if (!res.ok || !isJson) {
           console.warn(`[Evaluation] Status check returned HTTP ${res.status}`);
+          if (res.status === 401 || res.status === 403) {
+            router.replace("/dashboard");
+          }
           return;
         }
 
         const data = await res.json();
+        if (!isMounted) return;
 
         if (data?.success) {
+          // Enforce strict rule: must complete initial questionnaire + biodata first
+          if (data.isInitialQuestionnaireCompleted === false) {
+            try {
+              sessionStorage.removeItem(`simulasi_qs_done_${user?.id}`);
+              sessionStorage.removeItem(`simulasi_eval_done_${user?.id}`);
+            } catch {}
+            toast.warning("Silakan lengkapi biodata dan kuesioner profil awal terlebih dahulu.", {
+              id: "eval-need-initial-qs",
+            });
+            router.replace("/questionnaire");
+            return;
+          }
+
           setIsSimulationEnded(Boolean(data.isSimulationEnded));
+          setCanAccessEvaluation(Boolean(data.canAccessEvaluation));
+          setLockReason(data.lockReason || null);
 
-          const localDone =
-            typeof window !== "undefined" &&
-            sessionStorage.getItem(`simulasi_eval_done_${user?.id}`) === "true";
-
-          if (data.isCompleted || localDone) {
+          if (data.isCompleted) {
             setIsCompleted(true);
             setCompletedAt(data.completedAt || new Date().toISOString());
             if (data.evaluation) {
@@ -93,46 +112,65 @@ export default function EvaluationPage() {
             try {
               sessionStorage.setItem(`simulasi_eval_done_${user?.id}`, "true");
             } catch {}
+          } else {
+            setIsCompleted(false);
+            setCompletedAt(null);
+            try {
+              sessionStorage.removeItem(`simulasi_eval_done_${user?.id}`);
+            } catch {}
           }
         }
       } catch (err) {
         console.error("Gagal memeriksa status evaluasi:", err);
       } finally {
-        setLoading(false);
+        if (isMounted) setLoading(false);
       }
     }
 
     checkStatus();
 
-    // Realtime unlock listener when simulation ends (Periode 3 Sesi 4 Selesai)
+    // Realtime unlock/lock listener when simulation ends or resets
     const socket = getSocket();
 
-    const handleSimulationFinished = () => {
-      setIsSimulationEnded(true);
-      toast.success("Seluruh sesi perdagangan selesai! Kuesioner evaluasi kini terbuka.", {
-        id: "eval-unlocked",
-      });
+    const handleSimulationFinished = async () => {
+      await checkStatus();
     };
 
-    const handleSessionCompleted = (data: {
+    const handleSessionCompleted = async (data: {
       periodNumber: number;
       sessionIdx?: number;
       sessionNumber?: number;
     }) => {
       if (data.periodNumber === 3 && (data.sessionIdx === 3 || data.sessionNumber === 4)) {
-        setIsSimulationEnded(true);
-        toast.success("Seluruh sesi perdagangan selesai! Kuesioner evaluasi kini terbuka.", {
-          id: "eval-unlocked",
-        });
+        await checkStatus();
       }
+    };
+
+    const handleEvaluationLocked = async () => {
+      await checkStatus();
+    };
+
+    const handleForceQuestionnaire = () => {
+      try {
+        sessionStorage.removeItem(`simulasi_qs_done_${user?.id}`);
+        sessionStorage.removeItem(`simulasi_eval_done_${user?.id}`);
+      } catch {}
+      router.replace("/questionnaire");
     };
 
     socket.on("simulation-finished", handleSimulationFinished);
     socket.on("session-completed", handleSessionCompleted);
+    socket.on("evaluation-locked", handleEvaluationLocked);
+    socket.on("period-started", handleEvaluationLocked);
+    socket.on("force-questionnaire", handleForceQuestionnaire);
 
     return () => {
+      isMounted = false;
       socket.off("simulation-finished", handleSimulationFinished);
       socket.off("session-completed", handleSessionCompleted);
+      socket.off("evaluation-locked", handleEvaluationLocked);
+      socket.off("period-started", handleEvaluationLocked);
+      socket.off("force-questionnaire", handleForceQuestionnaire);
     };
   }, [hydrated, user, router]);
 
@@ -351,7 +389,7 @@ export default function EvaluationPage() {
               </div>
             </Card>
           </motion.div>
-        ) : !isSimulationEnded ? (
+        ) : !isSimulationEnded || !canAccessEvaluation ? (
           <motion.div
             initial={{ opacity: 0, scale: 0.96 }}
             animate={{ opacity: 1, scale: 1 }}
@@ -362,21 +400,40 @@ export default function EvaluationPage() {
                 <Lock className="size-9 sm:size-11" />
               </div>
 
-              <div className="space-y-2 max-w-md mx-auto">
-                <div className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-amber-500/10 text-amber-600 dark:text-amber-400 text-xs font-black tracking-wide uppercase border border-amber-500/20">
-                  <AlertCircle className="size-3.5" />
-                  <span>Simulasi Masih Berjalan</span>
+              {lockReason === "DID_NOT_PARTICIPATE_IN_TRADING" ||
+              lockReason === "COMPLETED_PRETEST_AFTER_SIMULATION" ? (
+                <div className="space-y-2 max-w-md mx-auto">
+                  <div className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-amber-500/10 text-amber-600 dark:text-amber-400 text-xs font-black tracking-wide uppercase border border-amber-500/20">
+                    <AlertCircle className="size-3.5" />
+                    <span>Belum Memenuhi Syarat Sesi</span>
+                  </div>
+                  <h2 className="text-xl sm:text-2xl font-black text-foreground">
+                    Anda Belum Mengikuti Sesi Trading
+                  </h2>
+                  <p className="text-xs sm:text-sm text-muted-foreground leading-relaxed">
+                    Kuesioner evaluasi hanya terbuka bagi responden yang telah mengikuti rangkaian sesi trading pada siklus simulasi berjalan hingga <strong>Periode 3 Sesi 4</strong>.
+                  </p>
+                  <p className="text-[11px] text-amber-600 dark:text-amber-400 font-medium pt-1">
+                    Silakan kembali ke Dashboard atau Ruang Trading dan tunggu sesi simulasi berikutnya dijalankan oleh admin.
+                  </p>
                 </div>
-                <h2 className="text-xl sm:text-2xl font-black text-foreground">
-                  Kuesioner Evaluasi Belum Terbuka
-                </h2>
-                <p className="text-xs sm:text-sm text-muted-foreground leading-relaxed">
-                  Kuesioner evaluasi ini baru dapat diakses setelah seluruh rangkaian perdagangan saham diselesaikan hingga <strong>Periode 3 Sesi 4 Ronde 2</strong>.
-                </p>
-                <p className="text-[11px] text-amber-600 dark:text-amber-400 font-medium pt-1">
-                  Halaman ini akan terbuka secara otomatis begitu sesi akhir perdagangan selesai.
-                </p>
-              </div>
+              ) : (
+                <div className="space-y-2 max-w-md mx-auto">
+                  <div className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-amber-500/10 text-amber-600 dark:text-amber-400 text-xs font-black tracking-wide uppercase border border-amber-500/20">
+                    <AlertCircle className="size-3.5" />
+                    <span>Simulasi Belum Selesai</span>
+                  </div>
+                  <h2 className="text-xl sm:text-2xl font-black text-foreground">
+                    Kuesioner Evaluasi Belum Terbuka
+                  </h2>
+                  <p className="text-xs sm:text-sm text-muted-foreground leading-relaxed">
+                    Kuesioner evaluasi ini baru dapat diakses setelah seluruh rangkaian perdagangan saham diselesaikan hingga <strong>Periode 3 Sesi 4 Ronde 2</strong>.
+                  </p>
+                  <p className="text-[11px] text-amber-600 dark:text-amber-400 font-medium pt-1">
+                    Halaman ini akan terbuka secara otomatis begitu sesi akhir perdagangan selesai.
+                  </p>
+                </div>
+              )}
 
               <div className="pt-2 flex flex-col sm:flex-row items-center justify-center gap-3">
                 <Button

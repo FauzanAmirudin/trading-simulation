@@ -6,12 +6,29 @@ import {
   EVALUATION_QUESTIONS,
   getEvaluationOptionLabel,
 } from "@/lib/evaluation-questions";
+import { getSession } from "@/lib/auth-server";
+import { evaluateUserEvaluationAccess } from "@/lib/evaluation-guard";
 
 export const dynamic = "force-dynamic";
 export const revalidate = 0;
 
 export async function POST(req: NextRequest) {
   try {
+    const session = getSession(req);
+    if (!session) {
+      return NextResponse.json(
+        { error: "Sesi login Anda tidak valid atau telah berakhir. Silakan masuk kembali." },
+        { status: 401 }
+      );
+    }
+
+    if (session.role === "admin") {
+      return NextResponse.json(
+        { error: "Akun admin tidak dapat mengirimkan kuesioner evaluasi responden." },
+        { status: 403 }
+      );
+    }
+
     const body = await req.json();
     const { userId, answers } = body;
 
@@ -30,6 +47,13 @@ export async function POST(req: NextRequest) {
       );
     }
 
+    if (session.id !== uId) {
+      return NextResponse.json(
+        { error: "Akses ditolak: Anda hanya dapat mengirimkan evaluasi untuk akun Anda sendiri." },
+        { status: 403 }
+      );
+    }
+
     // Verify user exists and is a respondent
     const [user] = await db
       .select({ id: users.id, nama: users.nama, role: users.role })
@@ -42,6 +66,43 @@ export async function POST(req: NextRequest) {
         { error: "Responden tidak ditemukan." },
         { status: 404 }
       );
+    }
+
+    if (user.role !== "responden") {
+      return NextResponse.json(
+        { error: "Hanya akun responden yang dapat mengisi evaluasi simulasi." },
+        { status: 403 }
+      );
+    }
+
+    // Enforce strict server-side workflow eligibility guard
+    const access = await evaluateUserEvaluationAccess(uId);
+
+    if (access.isAlreadyEvaluated) {
+      return NextResponse.json(
+        { error: "Evaluasi simulasi Anda sudah tersimpan sebelumnya dan tidak dapat diubah ulang." },
+        { status: 409 }
+      );
+    }
+
+    if (!access.isInitialQuestionnaireCompleted) {
+      return NextResponse.json(
+        {
+          error:
+            "Anda wajib menyelesaikan pengisian biodata dan kuesioner awal terlebih dahulu sebelum mengisi evaluasi.",
+        },
+        { status: 403 }
+      );
+    }
+
+    if (!access.isSimulationEnded || !access.canAccessEvaluation) {
+      const msg =
+        access.lockReason === "DID_NOT_PARTICIPATE_IN_TRADING" ||
+        access.lockReason === "COMPLETED_PRETEST_AFTER_SIMULATION"
+          ? "Akses evaluasi ditolak: Anda belum mengikuti sesi simulasi perdagangan hingga akhir pada siklus berjalan."
+          : "Kuesioner evaluasi belum terbuka. Evaluasi hanya dapat diisi setelah sesi trading paling akhir (Periode 3 Sesi 4) selesai.";
+
+      return NextResponse.json({ error: msg, lockReason: access.lockReason }, { status: 403 });
     }
 
     // Validate that all 10 questions are answered (1..10) with values 1..5

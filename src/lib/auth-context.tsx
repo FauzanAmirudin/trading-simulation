@@ -85,6 +85,11 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     try {
       localStorage.setItem("user", JSON.stringify(u));
       localStorage.setItem("simulasi_investasi_last_active", String(Date.now()));
+      if (typeof window !== "undefined") {
+        // Clear cached completion flags on fresh login so QuestionnaireGuard always verifies against server DB
+        sessionStorage.removeItem(`simulasi_qs_done_${u.id}`);
+        sessionStorage.removeItem(`simulasi_eval_done_${u.id}`);
+      }
       const cachedBal = sessionStorage.getItem(`simulasi_balance_${u.id}`);
       if (cachedBal) setBalance(Number(cachedBal));
     } catch {
@@ -104,6 +109,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       if (typeof window !== "undefined") {
         if (prevUserId) {
           sessionStorage.removeItem(`simulasi_qs_done_${prevUserId}`);
+          sessionStorage.removeItem(`simulasi_eval_done_${prevUserId}`);
           sessionStorage.removeItem(`simulasi_balance_${prevUserId}`);
         }
       }

@@ -1,13 +1,13 @@
 import { NextRequest, NextResponse } from "next/server";
-import { db } from "@/db/connect";
-import { simulationEvaluations, experimentalConfig, rounds } from "@/db/schema";
-import { eq, and } from "drizzle-orm";
+import { getSession } from "@/lib/auth-server";
+import { evaluateUserEvaluationAccess } from "@/lib/evaluation-guard";
 
 export const dynamic = "force-dynamic";
 export const revalidate = 0;
 
 export async function GET(req: NextRequest) {
   try {
+    const session = getSession(req);
     const { searchParams } = new URL(req.url);
     const userIdParam = searchParams.get("userId");
 
@@ -26,61 +26,25 @@ export async function GET(req: NextRequest) {
       );
     }
 
-    // 1. Check if user already submitted evaluation
-    const [evalRecord] = await db
-      .select()
-      .from(simulationEvaluations)
-      .where(eq(simulationEvaluations.userId, userId))
-      .limit(1);
-
-    // 2. Check if the trading simulation has ended (Period 3 Session 4 completed)
-    let isSimulationEnded = false;
-
-    // Check config
-    const [cfg] = await db
-      .select()
-      .from(experimentalConfig)
-      .where(eq(experimentalConfig.key, "period_3_completed_sessions"))
-      .limit(1);
-
-    if (cfg && cfg.content) {
-      try {
-        const completedSessions: number[] = JSON.parse(cfg.content);
-        // Session 4 has sessionIdx = 3
-        if (completedSessions.includes(3)) {
-          isSimulationEnded = true;
-        }
-      } catch {
-        // ignore parse error
-      }
+    if (session && session.role !== "admin" && session.id !== userId) {
+      return NextResponse.json(
+        { error: "Akses ditolak: Anda hanya dapat memeriksa status evaluasi akun Anda sendiri." },
+        { status: 403 }
+      );
     }
 
-    // Secondary check: closed final round in period 3 sessionGroup 4 (roundIndex 1 is the 2nd and final round of Session 4)
-    if (!isSimulationEnded) {
-      const [closedRound] = await db
-        .select({ id: rounds.id })
-        .from(rounds)
-        .where(
-          and(
-            eq(rounds.period, 3),
-            eq(rounds.sessionGroup, 4),
-            eq(rounds.roundIndex, 1),
-            eq(rounds.status, "closed")
-          )
-        )
-        .limit(1);
-
-      if (closedRound) {
-        isSimulationEnded = true;
-      }
-    }
+    const access = await evaluateUserEvaluationAccess(userId);
+    const evalRecord = access.evaluationRecord;
 
     return NextResponse.json(
       {
         success: true,
-        isSimulationEnded,
-        isCompleted: Boolean(evalRecord?.isCompleted),
-        completedAt: evalRecord?.completedAt || null,
+        isSimulationEnded: access.isSimulationEnded,
+        isInitialQuestionnaireCompleted: access.isInitialQuestionnaireCompleted,
+        canAccessEvaluation: access.canAccessEvaluation,
+        lockReason: access.lockReason,
+        isCompleted: access.isAlreadyEvaluated,
+        completedAt: access.completedAt,
         evaluation: evalRecord
           ? {
               q1: evalRecord.q1,

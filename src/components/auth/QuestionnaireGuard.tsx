@@ -161,8 +161,14 @@ export default function QuestionnaireGuard({
                 sessionStorage.removeItem(`simulasi_eval_done_${user.id}`);
               } catch {}
             }
-            if (evalData.success && evalData.isSimulationEnded && !evalData.isCompleted) {
-              // Simulation ended but respondent hasn't filled evaluation: FORCE TO EVALUATION
+            if (
+              evalData.success &&
+              evalData.isInitialQuestionnaireCompleted &&
+              evalData.isSimulationEnded &&
+              evalData.canAccessEvaluation &&
+              !evalData.isCompleted
+            ) {
+              // Simulation ended cleanly for this eligible participant: FORCE TO EVALUATION
               if (pathname !== "/questionnaire/evaluation") {
                 router.push("/questionnaire/evaluation");
                 return;
@@ -189,15 +195,40 @@ export default function QuestionnaireGuard({
     // 3. Listen for real-time simulation completion (Periode 3 Sesi 4 ends)
     const socket = getSocket();
 
-    const handleKickToEvaluation = () => {
+    let isRedirectingToEval = false;
+
+    const handleKickToEvaluation = async () => {
+      if (isRedirectingToEval) return;
       const evalDone =
         typeof window !== "undefined" &&
         sessionStorage.getItem(`simulasi_eval_done_${user?.id}`) === "true";
       if (evalDone) return;
 
+      // Authoritative check before redirecting
+      try {
+        const evalRes = await fetch(`/api/evaluation/status?userId=${encodeURIComponent(user?.id || "")}&_t=${Date.now()}`, {
+          cache: "no-store",
+          headers: { Accept: "application/json" },
+        });
+        if (!evalRes.ok) return;
+        const evalData = await evalRes.json();
+        if (
+          !evalData?.success ||
+          !evalData.isInitialQuestionnaireCompleted ||
+          !evalData.isSimulationEnded ||
+          !evalData.canAccessEvaluation ||
+          evalData.isCompleted
+        ) {
+          return;
+        }
+      } catch {
+        return;
+      }
+
+      isRedirectingToEval = true;
       toast.info(
         "Sesi simulasi perdagangan saham telah selesai! Mengalihkan ke evaluasi akhir...",
-        { duration: 4000 }
+        { id: "eval-redirect-toast", duration: 4000 }
       );
       if (pathname !== "/questionnaire/evaluation") {
         router.push("/questionnaire/evaluation");
@@ -218,8 +249,15 @@ export default function QuestionnaireGuard({
       }
     };
 
+    const handleEvaluationLocked = () => {
+      if (pathname === "/questionnaire/evaluation") {
+        router.push("/dashboard");
+      }
+    };
+
     socket.on("simulation-finished", handleSimulationFinished);
     socket.on("session-completed", handleSessionCompleted);
+    socket.on("evaluation-locked", handleEvaluationLocked);
 
     const handleExperimentReset = (data?: { mode?: string }) => {
       if (data?.mode === "full") {
@@ -258,6 +296,7 @@ export default function QuestionnaireGuard({
       isMounted = false;
       socket.off("simulation-finished", handleSimulationFinished);
       socket.off("session-completed", handleSessionCompleted);
+      socket.off("evaluation-locked", handleEvaluationLocked);
       socket.off("experiment-reset", handleExperimentReset);
       socket.off("force-questionnaire", handleForceQuestionnaire);
     };
